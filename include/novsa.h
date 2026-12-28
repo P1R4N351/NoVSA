@@ -80,8 +80,24 @@ typedef struct {
 	uint8_t  al;             /* 4 or 8 */
 	uint8_t  mcs;            /* DCI field (0..31) or TBS index */
 	uint8_t  n_prb_alloc;    /* allocated PRBs (informational PHY metric) */
+	uint8_t  a_len;          /* DCI payload length in bits (1..32) */
+	uint8_t  payload_bits[32]; /* broadcast SI/P-RNTI DCI payload bits only */
 	float    soft_corr;      /* re-encoded soft correlation [0..1] */
 } novsa_dci_hit_t;
+
+typedef struct {
+	bool     ok;
+	bool     is_sib1;
+	uint8_t  rnti_kind;      /* NOVSA_RNTI_SI or NOVSA_RNTI_PAGING */
+	uint8_t  dci_fmt;        /* 0=1C, 1=1A */
+	uint8_t  rv_idx;
+	uint8_t  turbo_iters;
+	uint8_t  n_prb_alloc;
+	uint8_t  freq_band_ind;  /* 1..64 if SIB1 UPER valid, else 0; PLMN/TAC/CellID skipped & never stored */
+	uint16_t tbs_bits;
+	uint16_t crc24_trials;  /* Turbo decode attempts across DCI candidates and RVs */
+	float    llr_mean;
+} novsa_sib_proof_t;
 
 typedef struct {
 	bool             ok;
@@ -138,6 +154,7 @@ typedef struct {
 	float            tau_rms_ns;
 	float            cir_db[NOVSA_CIR_TAPS];
 	novsa_ctrl_res_t ctrl;
+	novsa_sib_proof_t sib_proof;
 	uint16_t         mod_counts[NOVSA_MOD_COUNT];
 	uint16_t         active_prbs;
 	float            prb_util_pct;
@@ -188,6 +205,16 @@ typedef struct {
 	float    pbch_yi[5][72];
 	float    pbch_h[4][2][72];
 	float    pbch_soft[480];
+	int16_t  tc_alpha[2244][8];
+	float    tc_sys[2244];
+	float    tc_p1[2244];
+	float    tc_p2[2244];
+	float    tc_ext[2244];
+	float    tc_wb[3 * 2272];
+	uint16_t tc_pi[2240];
+	int16_t  tc_sys_q[2240];
+	int16_t  tc_par_q[2240];
+	float    tc_pdsch_llr[8192];
 } novsa_ws_t;
 
 /* Core initialization & DSP helpers (novsa_dsp.c). */
@@ -234,6 +261,16 @@ void     novsa_analyze_pdsch(novsa_ws_t *ws, const novsa_cell_t *cell, int sf,
 int      novsa_analyze_subframe_40m(novsa_ws_t *ws, const int16_t *iq40, int n_samp,
 				    const novsa_cell_t *cell, int sf, double lead_40m,
 				    novsa_sf_res_t *res);
+
+/* Broadcast PDSCH Turbo (Max-Log-MAP) & CRC-24A verifier (novsa_turbo.c). */
+uint32_t novsa_crc24a(const uint8_t *bits, int len);
+int      novsa_turbo_qpp_params(int k_bits, int *k_cb_out, int *f1_out, int *f2_out);
+int      novsa_turbo_rate_dematch(novsa_ws_t *ws, const float *llr_in, int e_len,
+				  int k_cb, int rv_idx, float tail1[6], float tail2[6]);
+int      novsa_turbo_decode(novsa_ws_t *ws, const float *llr_in, int e_len,
+			    int tbs_bits, int rv_idx, uint8_t *tb_out, int *iters_out);
+void     novsa_verify_broadcast_pdsch(novsa_ws_t *ws, const novsa_cell_t *cell,
+				      int sf, novsa_sf_res_t *res);
 
 #ifdef __cplusplus
 }

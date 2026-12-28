@@ -1,7 +1,7 @@
 CC     ?= cc
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wno-sign-conversion -Iinclude
 LIB    := -lm
-SRCS   := src/novsa_dsp.c src/novsa_sync.c src/novsa_ctrl.c src/novsa_pdsch.c
+SRCS   := src/novsa_dsp.c src/novsa_sync.c src/novsa_ctrl.c src/novsa_pdsch.c src/novsa_turbo.c
 OBJS   := $(patsubst src/%.c,build/%.o,$(SRCS))
 
 .PHONY: all test p10 bss clean

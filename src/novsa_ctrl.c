@@ -401,6 +401,8 @@ static void check_css_dci(novsa_ws_t *ws, const novsa_cell_t *cell,
 					(bits[a_len - 3] << 2) | (bits[a_len - 2] << 1) |
 					bits[a_len - 1]));
 	hit->n_prb_alloc = 0U;
+	hit->a_len = (uint8_t)a_len;
+	memcpy(hit->payload_bits, bits, (size_t)((a_len < 32) ? a_len : 32));
 	hit->soft_corr = corr;
 }
 

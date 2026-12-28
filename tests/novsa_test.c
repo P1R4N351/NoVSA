@@ -720,6 +720,308 @@ static void test8_fault_injections(void)
 	printf("TEST 8 PASS (fault_injections_and_guards)\n");
 }
 
+static void t_turbo_encode_rm(const uint8_t *tb, int tbs_bits, int rv_idx, int e_len,
+			      uint8_t *e_out)
+{
+	int k_cb = 0, f1 = 0, f2 = 0;
+	assert(novsa_turbo_qpp_params(tbs_bits + 24, &k_cb, &f1, &f2) == 0);
+	const int filler = k_cb - (tbs_bits + 24);
+	uint8_t in[2240];
+	memset(in, 0, (size_t)k_cb);
+	memcpy(in + filler, tb, (size_t)tbs_bits);
+	const uint32_t crc = novsa_crc24a(tb, tbs_bits);
+	for (int i = 0; i < 24; i++) in[filler + tbs_bits + i] = (uint8_t)((crc >> (23 - i)) & 1U);
+	uint8_t d0[2244], d1[2244], d2[2244];
+	int r1[3] = {0}, r2[3] = {0};
+	for (int i = 0; i < k_cb; i++) {
+		const int b1 = in[i];
+		const int fb1 = b1 ^ r1[2] ^ r1[1];
+		d0[i] = (uint8_t)b1;
+		d1[i] = (uint8_t)(r1[2] ^ r1[0] ^ fb1);
+		r1[2] = r1[1]; r1[1] = r1[0]; r1[0] = fb1;
+		const int pi = (int)(((long)f1 * i + (long)f2 * (long)i * i) % k_cb);
+		const int b2 = in[pi];
+		const int fb2 = b2 ^ r2[2] ^ r2[1];
+		d2[i] = (uint8_t)(r2[2] ^ r2[0] ^ fb2);
+		r2[2] = r2[1]; r2[1] = r2[0]; r2[0] = fb2;
+	}
+	uint8_t t1[6], t2[6];
+	for (int j = 0; j < 3; j++) {
+		const int b1 = r1[2] ^ r1[1];
+		const int fb1 = b1 ^ r1[2] ^ r1[1];
+		t1[2 * j] = (uint8_t)b1;
+		t1[2 * j + 1] = (uint8_t)(r1[2] ^ r1[0] ^ fb1);
+		r1[2] = r1[1]; r1[1] = r1[0]; r1[0] = fb1;
+		const int b2 = r2[2] ^ r2[1];
+		const int fb2 = b2 ^ r2[2] ^ r2[1];
+		t2[2 * j] = (uint8_t)b2;
+		t2[2 * j + 1] = (uint8_t)(r2[2] ^ r2[0] ^ fb2);
+		r2[2] = r2[1]; r2[1] = r2[0]; r2[0] = fb2;
+	}
+	d0[k_cb] = t1[0]; d1[k_cb] = t1[1]; d2[k_cb] = t1[2];
+	d0[k_cb+1] = t1[3]; d1[k_cb+1] = t1[4]; d2[k_cb+1] = t1[5];
+	d0[k_cb+2] = t2[0]; d1[k_cb+2] = t2[1]; d2[k_cb+2] = t2[2];
+	d0[k_cb+3] = t2[3]; d1[k_cb+3] = t2[4]; d2[k_cb+3] = t2[5];
+	static const uint8_t rm_p[32] = {
+		0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
+		1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
+	};
+	const int d = k_cb + 4, rows = (d + 31) / 32, k_p = rows * 32, nd = k_p - d, n_cb = 3 * k_p;
+	static int8_t w[3 * 2272];
+	memset(w, -1, (size_t)n_cb);
+	for (int k = 0; k < k_p; k++) {
+		const int orig0 = (k % rows) * 32 + (int)rm_p[k / rows] - nd;
+		if (orig0 >= filler && orig0 < d) { w[k] = (int8_t)d0[orig0]; w[k_p + 2*k] = (int8_t)d1[orig0]; }
+		else if (orig0 >= 0 && orig0 < filler) { w[k] = -1; w[k_p + 2*k] = -1; }
+		const int k2 = ((int)rm_p[k / rows] + 32 * (k % rows) + 1) % k_p - nd;
+		if (k2 >= 0 && k2 < d) w[k_p + 2*k + 1] = (int8_t)d2[k2];
+	}
+	/* Filler in stream 0/1: note TS 36.212 sets filler=0 in turbo encoder, rate matcher drops them only if NULL. */
+	for (int k = 0; k < k_p; k++) {
+		const int orig0 = (k % rows) * 32 + (int)rm_p[k / rows] - nd;
+		if (orig0 >= 0 && orig0 < filler) { w[k] = 0; w[k_p + 2*k] = (int8_t)d1[orig0]; }
+	}
+	const int k0 = rows * (2 * ((n_cb + 8 * rows - 1) / (8 * rows)) * (rv_idx & 3) + 2);
+	int taken = 0, jp = k0 % n_cb;
+	for (int it = 0; it < e_len * 3 + n_cb && taken < e_len; it++) {
+		if (w[jp] >= 0) e_out[taken++] = (uint8_t)w[jp];
+		jp = (jp + 1 == n_cb) ? 0 : (jp + 1);
+	}
+	assert(taken == e_len);
+}
+
+static void test9_turbo_crc24a_and_awgn(void)
+{
+	static const int tbs_list[8] = { 144, 208, 328, 488, 600, 1000, 1736, 2216 };
+	uint64_t seed = 9001ULL;
+	int ok_cnt = 0;
+	for (int ti = 0; ti < 8; ti++) {
+		const int tbs = tbs_list[ti];
+		uint8_t tb[2216], e[6144], dec[2248];
+		float llr[6144];
+		for (int i = 0; i < tbs; i++) tb[i] = (uint8_t)(rand_u(&seed) >= 0.5);
+		const int e_len = (tbs * 3 < 6000) ? (tbs * 3) : 6000;
+		for (int rv = 0; rv < 4; rv++) {
+			t_turbo_encode_rm(tb, tbs, rv, e_len, e);
+			for (int i = 0; i < e_len; i++) llr[i] = (e[i] ? -2.0f : 2.0f) + rand_gauss(&seed) * 0.8f;
+			int iters = 0;
+			assert(novsa_turbo_decode(&g_ws, llr, e_len, tbs, rv, dec, &iters) == 0);
+			assert(memcmp(tb, dec, (size_t)tbs) == 0);
+			ok_cnt++;
+		}
+	}
+	/* Corrupted CRC must be rejected. */
+	uint8_t tb[208], e[1024], dec[240]; float llr[1024];
+	for (int i = 0; i < 208; i++) tb[i] = (uint8_t)(i & 1);
+	t_turbo_encode_rm(tb, 208, 0, 1024, e);
+	e[10] ^= 1; e[50] ^= 1; e[100] ^= 1; e[200] ^= 1;
+	for (int i = 0; i < 1024; i++) llr[i] = e[i] ? -0.5f : 0.5f;
+	for (int i = 0; i < 400; i++) llr[i] = rand_gauss(&seed) * 2.0f;
+	assert(novsa_turbo_decode(&g_ws, llr, 1024, 208, 0, dec, NULL) == -1);
+	printf("TEST 9 PASS (turbo_crc24a_qpp_and_awgn): %d/32 (TBSxRV) exact + corruption rejected\n", ok_cnt);
+}
+
+static void t_pack_bits(uint8_t *dst, int *pos, uint32_t val, int len)
+{
+	for (int i = len - 1; i >= 0; i--) dst[(*pos)++] = (uint8_t)((val >> i) & 1U);
+}
+
+static int t_build_sib1_bits(uint8_t *tb, int tbs_bits, int band)
+{
+	memset(tb, 0, (size_t)tbs_bits);
+	int pos = 0;
+	t_pack_bits(tb, &pos, 1U, 2);   /* c1, SIB1 */
+	t_pack_bits(tb, &pos, 0U, 3);   /* optionals */
+	t_pack_bits(tb, &pos, 0U, 1);   /* csg=0 */
+	t_pack_bits(tb, &pos, 0U, 3);   /* nplmn=1 */
+	t_pack_bits(tb, &pos, 1U, 1);   /* mcc present */
+	t_pack_bits(tb, &pos, 0x310U, 12); /* dummy test MCC */
+	t_pack_bits(tb, &pos, 1U, 1);   /* 3-digit mnc */
+	t_pack_bits(tb, &pos, 0x410U, 12); /* dummy test MNC */
+	t_pack_bits(tb, &pos, 0U, 1);   /* reserved */
+	t_pack_bits(tb, &pos, 0x1234U, 16); /* dummy TAC */
+	t_pack_bits(tb, &pos, 0x0ABCDEFU, 28); /* dummy CellID */
+	t_pack_bits(tb, &pos, 3U, 3);   /* not barred, reselect, csgInd */
+	t_pack_bits(tb, &pos, 0U, 1);   /* q-RxLevMinOffset absent */
+	t_pack_bits(tb, &pos, 10U, 6);  /* q-RxLevMin */
+	t_pack_bits(tb, &pos, (uint32_t)(band - 1), 6); /* freqBandIndicator */
+	return pos;
+}
+
+static void t_inject_dci_and_pdsch(const novsa_cell_t *cell, int sf, int cfi, int fmt,
+				   int tbs_bits, int band, float gr[4][NOVSA_SYMS][NOVSA_MAX_SC],
+				   float gi[4][NOVSA_SYMS][NOVSA_MAX_SC])
+{
+	/* Build minimal DCI 1A (localized, rb=0, len=3, mcs=5, tpc=1 -> 3PRB TBS=224) or DCI 1C (gap=0, rb=0, len=4, mcs=7 -> TBS=208). */
+	const int nprb = cell->nprb, n_sc = 12 * nprb;
+	uint8_t used[3][NOVSA_MAX_SC / 4]; memset(used, 0, sizeof(used));
+	const int k_bar = 6 * (cell->pci % (2 * nprb));
+	for (int i = 0; i < 4; i++) used[0][((k_bar + ((i * nprb) / 2) * 6) % n_sc) / 6] = 1U;
+	static const int div_tab[4] = { 48, 16, 8, 4 };
+	const int d_ph = div_tab[cell->phich_res & 3];
+	const int n_grp = (nprb + d_ph - 1) / d_ph;
+	const int n_l0 = 2 * nprb, n_av0 = n_l0 - 4;
+	const int n_l1 = (cell->ports >= 4) ? (2 * nprb) : (3 * nprb);
+	uint8_t free0[200]; int nf0 = 0;
+	for (int r = 0; r < n_l0; r++) if (!used[0][r]) free0[nf0++] = (uint8_t)r;
+	for (int g = 0; g < n_grp; g++) {
+		for (int t = 0; t < 3; t++) {
+			const int l = (cell->phich_ext && t < cfi) ? t : 0;
+			const int n_li = (l == 0) ? n_av0 : n_l1;
+			const int ni = ((cell->pci * n_li) / n_l0 + g + (t * n_li) / 3) % n_li;
+			const int rg = (l == 0) ? (int)free0[ni % nf0] : ni;
+			used[l][rg] = 1U;
+		}
+	}
+	uint16_t rk_all[NOVSA_MAX_REG]; uint8_t rl_all[NOVSA_MAX_REG]; int nr = 0;
+	for (int k = 0; k < n_sc; k++) {
+		for (int l = 0; l < cfi; l++) {
+			const int step = (l == 0 || (l == 1 && cell->ports >= 4)) ? 6 : 4;
+			if ((k % step) == 0 && !used[l][k / step]) { rk_all[nr] = (uint16_t)k; rl_all[nr] = (uint8_t)l; nr++; }
+		}
+	}
+	int in_i[NOVSA_MAX_REG], log_i[NOVSA_MAX_REG];
+	for (int i = 0; i < nr; i++) in_i[i] = i;
+	novsa_pdcch_deinterleave(in_i, nr, cell->pci, log_i);
+	const int a_len = novsa_dci_payload_len(nprb, cell->tdd, fmt);
+	uint8_t dbits[64] = {0}, d0[64], d1[64], d2[64], pd[8 * 72];
+	int pos = 0;
+	int prb_s0[4] = {0,1,2,3}, prb_s1[4] = {0,1,2,3}, n_alloc = 0;
+	if (fmt == 1) { /* DCI 1A, localized, rb=0, len=3 (RIV = 100*(3-1)+0 = 200), mcs=4 (TBS=208, 3PRB), tpc=1 */
+		const int rb_bits = a_len - 15;
+		t_pack_bits(dbits, &pos, 1U, 1); /* fmt 1A */
+		t_pack_bits(dbits, &pos, 0U, 1); /* localized */
+		t_pack_bits(dbits, &pos, (uint32_t)(nprb * 2 + 0), rb_bits); /* len=3, rb=0 */
+		t_pack_bits(dbits, &pos, 4U, 5); /* mcs=4 -> TBS=208 (3 PRB) */
+		t_pack_bits(dbits, &pos, 0U, 3); /* harq */
+		t_pack_bits(dbits, &pos, 0U, 1); /* ndi */
+		t_pack_bits(dbits, &pos, 0U, 2); /* rv=0 */
+		t_pack_bits(dbits, &pos, 1U, 2); /* tpc LSB=1 -> n_prb=3 */
+		n_alloc = 3;
+	} else { /* DCI 1C, gap=0, st=0, ln=1 (4 PRB), mcs=7 -> TBS=208 */
+		t_pack_bits(dbits, &pos, 0U, 1); /* gap=0 */
+		t_pack_bits(dbits, &pos, 0U, a_len - 6); /* RIV=0 -> st=0, len=4 VRB */
+		t_pack_bits(dbits, &pos, 7U, 5); /* mcs=7 -> TBS=208 */
+		n_alloc = 4;
+		/* Distributed VRB 0..3 for 100 PRB, N_gap=48 -> N_vrb=96, N_row=48 (PRB 48..51 skipped in gap1) */
+		prb_s0[0] = 0; prb_s0[1] = 2; prb_s0[2] = 4; prb_s0[3] = 6;
+		prb_s1[0] = 52; prb_s1[1] = 54; prb_s1[2] = 56; prb_s1[3] = 58;
+	}
+	const uint16_t crc = (uint16_t)(novsa_crc16_ccitt(dbits, a_len) ^ 0xFFFFU);
+	for (int i = 0; i < 16; i++) dbits[a_len + i] = (uint8_t)((crc >> (15 - i)) & 1U);
+	novsa_conv_encode_tb(dbits, a_len + 16, d0, d1, d2);
+	novsa_rate_match_cc(d0, d1, d2, a_len + 16, 4 * 72, pd);
+	uint32_t x1 = 0U, x2 = 0U;
+	novsa_gold_init((uint32_t)((sf << 9) + cell->pci), &x1, &x2);
+	for (int c = 0; c < 4; c++) {
+		for (int q = 0; q < 9; q++) {
+			const int gidx = 9 * c + q, l = rl_all[log_i[gidx]];
+			int rk[4]; reg_scs(rk_all[log_i[gidx]], l, cell->ports, cell->pci, rk);
+			float sr[4], si[4];
+			for (int j = 0; j < 4; j++) {
+				const uint8_t g0 = novsa_gold_bit(&x1, &x2), g1 = novsa_gold_bit(&x1, &x2);
+				sr[j] = (pd[72*c + 8*q + 2*j] ^ g0) ? -T_SQRT1_2 : T_SQRT1_2;
+				si[j] = (pd[72*c + 8*q + 2*j + 1] ^ g1) ? -T_SQRT1_2 : T_SQRT1_2;
+			}
+			map_sfbc_pair(cell->ports, true, sr[0], si[0], sr[1], si[1], gr, gi, l, rk[0], rk[1]);
+			map_sfbc_pair(cell->ports, false, sr[2], si[2], sr[3], si[3], gr, gi, l, rk[2], rk[3]);
+		}
+	}
+	/* Build SIB1 transport block & Turbo-encode into allocated PRBs. */
+	uint8_t tb[256], e_bits[8192];
+	(void)t_build_sib1_bits(tb, tbs_bits, band);
+	novsa_gold_init((0xFFFFU << 14) + ((uint32_t)sf << 9) + (uint32_t)cell->pci, &x1, &x2);
+	int n_re = 0;
+	for (int l = cfi; l < NOVSA_SYMS; l++) {
+		const int *prbs = (l < 7) ? prb_s0 : prb_s1;
+		for (int i = 0; i < n_alloc; i++) {
+			for (int s = 0; s < 12; s++) if (!is_crs_re_t(l, 12*prbs[i]+s, cell->ports, cell->pci)) n_re++;
+		}
+	}
+	t_turbo_encode_rm(tb, tbs_bits, 0, 2 * n_re, e_bits);
+	int bi = 0;
+	for (int l = cfi; l < NOVSA_SYMS; l++) {
+		const int *prbs = (l < 7) ? prb_s0 : prb_s1;
+		for (int i = 0; i < n_alloc; i++) {
+			int ks[12], nk = 0;
+			for (int s = 0; s < 12; s++) {
+				const int k = 12 * prbs[i] + s;
+				if (!is_crs_re_t(l, k, cell->ports, cell->pci)) ks[nk++] = k;
+			}
+			for (int p = 0; p + 1 < nk; p += 2) {
+				float sv[4];
+				for (int j = 0; j < 4; j++) {
+					const uint8_t g = novsa_gold_bit(&x1, &x2);
+					sv[j] = (e_bits[bi++] ^ g) ? -T_SQRT1_2 : T_SQRT1_2;
+				}
+				map_sfbc_pair(cell->ports, (p / 2 & 1) == 0, sv[0], sv[1], sv[2], sv[3], gr, gi, l, ks[p], ks[p+1]);
+			}
+		}
+	}
+}
+
+static void test10_end_to_end_sib1_crc24a(void)
+{
+	static float gr[4][NOVSA_SYMS][NOVSA_MAX_SC], gi[4][NOVSA_SYMS][NOVSA_MAX_SC];
+	const novsa_cell_t cell = { .ok = true, .mib_ok = true, .tdd = false, .pci = 156,
+				    .nprb = 100, .ports = 4, .phich_ext = 0, .phich_res = 1, .cfo_hz = 0.0f };
+	const float hp[4][2] = { {1.0f,0.0f}, {0.6f,0.3f}, {0.5f,-0.4f}, {-0.3f,0.5f} };
+	uint64_t seed = 2026ULL;
+	for (int fmt = 0; fmt <= 1; fmt++) {
+		memset(gr, 0, sizeof(gr)); memset(gi, 0, sizeof(gi));
+		static const int l01[4] = { 0, 4, 7, 11 }, l23[2] = { 1, 8 };
+		for (int p = 0; p < 2; p++) for (int s = 0; s < 4; s++) synth_crs(5, l01[s], p, cell.pci, cell.nprb, gr, gi);
+		for (int p = 2; p < 4; p++) for (int s = 0; s < 2; s++) synth_crs(5, l23[s], p, cell.pci, cell.nprb, gr, gi);
+		synth_ctrl_plane(&cell, 5, 1, 0, false, false, gr, gi);
+		t_inject_dci_and_pdsch(&cell, 5, 1, fmt, 208, (fmt == 1) ? 2 : 41, gr, gi);
+		/* Modulate OFDM subframe with noise -> iq40 */
+		static float td_r[48000], td_i[48000], fft[2 * 2048];
+		static const int cps[14] = { 160,144,144,144,144,144,144,160,144,144,144,144,144,144 };
+		int off = 0;
+		for (int l = 0; l < 14; l++) {
+			memset(fft, 0, sizeof(fft));
+			for (int k = 0; k < 1200; k++) {
+				float ar = 0.0f, ai = 0.0f;
+				for (int p = 0; p < 4; p++) {
+					ar += gr[p][l][k] * hp[p][0] - gi[p][l][k] * hp[p][1];
+					ai += gr[p][l][k] * hp[p][1] + gi[p][l][k] * hp[p][0];
+				}
+				const int b = (k < 600) ? (2048 - 600 + k) : (1 + k - 600);
+				fft[2 * b] = ar; fft[2 * b + 1] = ai;
+			}
+			novsa_fft_radix2(fft, 2048, 1);
+			const float inv = 1.0f / sqrtf(2048.0f);
+			for (int i = 0; i < cps[l]; i++) { td_r[off+i] = fft[2*(2048-cps[l]+i)]*inv; td_i[off+i] = fft[2*(2048-cps[l]+i)+1]*inv; }
+			for (int i = 0; i < 2048; i++) { td_r[off+cps[l]+i] = fft[2*i]*inv; td_i[off+cps[l]+i] = fft[2*i+1]*inv; }
+			off += cps[l] + 2048;
+		}
+		for (int s = 0; s < NOVSA_SPAN_40M; s++) {
+			const double p30 = (double)(s - 1600) * (NOVSA_FS_30M / NOVSA_FS_40M);
+			float ar = 0.0f, ai = 0.0f;
+			if (p30 >= 0.0 && p30 < (double)(off - 2)) {
+				const int i0 = (int)floor(p30); const float f = (float)(p30 - (double)i0);
+				ar = td_r[i0] + f * (td_r[i0+1] - td_r[i0]); ai = td_i[i0] + f * (td_i[i0+1] - td_i[i0]);
+			}
+			g_iq40[2*s] = (int16_t)lrintf(ar * 900.0f + rand_gauss(&seed) * 18.0f);
+			g_iq40[2*s+1] = (int16_t)lrintf(ai * 900.0f + rand_gauss(&seed) * 18.0f);
+		}
+		assert(novsa_analyze_subframe_40m(&g_ws, g_iq40, NOVSA_SPAN_40M, &cell, 5, 1600.0, &g_res) == 0);
+		printf("TEST 10 fmt=%d: cfi_ok=%d cfi=%u dci_hits=%u (fmt0=%u al=%u) ok=%d is_sib1=%d tbs=%u band=%u iters=%u\n",
+		       fmt, g_res.ctrl.ok, g_res.ctrl.cfi, g_res.ctrl.n_dci_hits,
+		       g_res.ctrl.n_dci_hits ? g_res.ctrl.dci_hits[0].fmt : 99,
+		       g_res.ctrl.n_dci_hits ? g_res.ctrl.dci_hits[0].al : 99,
+		       g_res.sib_proof.ok, g_res.sib_proof.is_sib1,
+		       g_res.sib_proof.tbs_bits, g_res.sib_proof.freq_band_ind, g_res.sib_proof.turbo_iters);
+		assert(g_res.sib_proof.ok && g_res.sib_proof.is_sib1);
+		assert(g_res.sib_proof.rnti_kind == NOVSA_RNTI_SI);
+		assert(g_res.sib_proof.crc24_trials >= 1U &&
+		       g_res.sib_proof.crc24_trials <= 4U * g_res.ctrl.n_dci_hits);
+		assert(g_res.sib_proof.tbs_bits == 208);
+		assert(g_res.sib_proof.freq_band_ind == (uint8_t)((fmt == 1) ? 2 : 41));
+	}
+	printf("TEST 10 PASS (end_to_end_sib1_dci1a_and_dci1c_4port)\n");
+}
+
 int main(void)
 {
 	test1_resampler_and_fft();
@@ -730,6 +1032,8 @@ int main(void)
 	test6_sync_fdd_tdd_mib();
 	test7_all_bws_and_interleaver();
 	test8_fault_injections();
-	printf("ALL 8 NOVSA HOST TESTS PASSED\n");
+	test9_turbo_crc24a_and_awgn();
+	test10_end_to_end_sib1_crc24a();
+	printf("ALL 10 NOVSA HOST TESTS PASSED\n");
 	return 0;
 }

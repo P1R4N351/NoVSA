@@ -1,6 +1,6 @@
-# NoVSA v1.0.0
+# NoVSA v1.1.0
 
-Receive-only, full-bandwidth **20 MHz (100-PRB) 4G LTE Vector Signal Analyzer** running on a bare **ESP32-S3** using `16/40 MS/s` raw 10-bit IQ samples from the internal radio front end (no external SDR, no LNA, no TX, `0 B` `.bss`, zero dynamic allocation inside `libnovsa`).
+Receive-only, full-bandwidth **20 MHz (100-PRB) 4G LTE Vector Signal Analyzer & Broadcast `PDSCH` Turbo `CRC-24A` (`SIB1`) Verifier** running on a bare **ESP32-S3** using `16/40 MS/s` raw 10-bit IQ samples from the internal radio front end (no external SDR, no LNA, no TX, `0 B` `.bss`, zero dynamic allocation inside `libnovsa`).
 
 ![NoVSA Live 20 MHz 4G LTE VSA](docs/figures/fig1_novsa_live_lte_vsa.png)
 
@@ -23,7 +23,22 @@ Receive-only, full-bandwidth **20 MHz (100-PRB) 4G LTE Vector Signal Analyzer** 
 
 All large scratch arrays reside in caller-supplied `novsa_ws_t` (PSRAM on ESP32-S3), yielding `0 B` `.data`/`.bss` and `< 4 KiB` stack usage per function.
 
-## Live On-Air Results (Bare ESP32-S3, Indoor, Zero External SDR)
+## `v1.1.0` — Live Broadcast `PDSCH` Turbo `CRC-24A` & `SIB1` Verification (`src/novsa_turbo.c`)
+
+Adds a pure-C11, zero-heap, `0 B` `.bss` 8-state `Max-Log-MAP` LTE Turbo decoder, rate dematcher, `CRC-24A` (`0x1864CFB`), and privacy-redacted broadcast `PDSCH` (`SI-RNTI 0xFFFF` / `P-RNTI 0xFFFE`, `DCI 1A/1C`) verifier, cross-checked against `srsRAN` rate matching (`20/20` `TBS×RV` exact). Only `tbs_bits`, `freq_band_ind`, `rv_idx`, `dci_fmt`, `rnti_kind`, `is_sib1`, `turbo_iters`, and `crc24_trials` are recorded; `PLMN`, `MCC`, `MNC`, `TAC`, `CellID`, and `C-RNTI` bits are skipped without being stored.
+
+Archived `v1.1.0` live summary: [`data/novsa_v1.1.0_live.json`](data/novsa_v1.1.0_live.json) (`novsa-v1.1.0-esp32s3-app.bin`, SHA-256 `89df86bf6f86031d874f3f3ac902454eee7d6a45aa5960360c740236dbe1f3d6`, `8/8` scheduled even-SFN `SF 5` captures per locked carrier):
+
+| Carrier (MHz) | PRB | `RS-SINR` (dB) | `CFI` OK | `SI` DCI | `SI CRC-24A` / Trials | Representative Verified `SIB1` | `P CRC-24A` | `256-QAM` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `1937.5` | `75` | `13.82` | `24/24` | `18` | **`6 / 22`** | **`band=2` (PCS), `TBS=224`, `RV=2`, `DCI 1A`, `1` iter** | `0` | `0` |
+| `2120.0` | `100` | `12.75` | `24/24` | `20` | **`9 / 9`** | **`band=4` (AWS-1), `TBS=256`, `RV=0`, `DCI 1A`, `1` iter** | `0` | `0` |
+| `2162.5` | `75` | `2.44` | `4/24` | `0` | `0 / 0` | — (honest null) | `0` | `0` |
+| `2605.0` | `100` | `20.39` | `24/24` | `0` | `0 / 0` | — (honest null, TDD) | `0` | `0` |
+
+Totals: **`15/31` live `SI-RNTI` Turbo `CRC-24A` passes**, `0` paging CRC passes, `0` live `256-QAM` classifications. Host suite: **`10/10 PASS`** (`P10_FN_LEN_CHECK bad=0 while=0 alloc=0`).
+
+## Live On-Air Results (`v1.0.0`, Bare ESP32-S3, Indoor, Zero External SDR)
 
 Archived dataset: [`data/novsa_live.json`](data/novsa_live.json) (`schema: piranesi.novsa-live/v1`, `24` timed `40 MS/s` subframes per locked carrier).
 

@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* NoVSA v1.0.0: Standalone ESP32-S3 receive-only 20 MHz 4G LTE Vector Signal Analyzer. */
+/* NoVSA: Standalone ESP32-S3 receive-only 20 MHz 4G LTE Vector Signal Analyzer. */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_sdr/esp_sdr.h"
 #include "freertos/FreeRTOS.h"
@@ -14,7 +15,6 @@
 #include "sdr_os.h"
 
 #define APP_FRAME_CYC     2400000ULL
-#define APP_SF_CYC        240000ULL
 #define APP_LEAD_US       40U
 #define APP_NUM_CAPTURES  24
 
@@ -27,6 +27,18 @@ typedef struct {
 	int          n_cfi_ok;
 	int          si_dci_ok;
 	int          p_dci_ok;
+	int          sib_crc24_ok;
+	int          sib_tbs;
+	int          sib_band;
+	int          sib_iters;
+	int          sib_fmt;
+	int          sib_rnti_kind;
+	int          sib_is_sib1;
+	int          sib_rv_idx;
+	int          si_crc24_ok;
+	int          p_crc24_ok;
+	int          crc24_trials;
+	int          sib1_sf5_captures;
 	int          phich_max;
 	int          phich_sum;
 	int          phich_ack_sum;
@@ -214,6 +226,21 @@ static void merge_sf_result(carrier_agg_t *agg, const novsa_sf_res_t *r)
 		if (r->ctrl.dci_hits[i].rnti_kind == NOVSA_RNTI_SI) agg->si_dci_ok++;
 		if (r->ctrl.dci_hits[i].rnti_kind == NOVSA_RNTI_PAGING) agg->p_dci_ok++;
 	}
+	agg->crc24_trials += r->sib_proof.crc24_trials;
+	if (r->sib_proof.ok) {
+		agg->sib_crc24_ok++;
+		if (r->sib_proof.rnti_kind == NOVSA_RNTI_SI) agg->si_crc24_ok++;
+		if (r->sib_proof.rnti_kind == NOVSA_RNTI_PAGING) agg->p_crc24_ok++;
+		if (agg->sib_tbs == 0 || r->sib_proof.is_sib1) {
+			agg->sib_tbs = (int)r->sib_proof.tbs_bits;
+			agg->sib_band = (int)r->sib_proof.freq_band_ind;
+			agg->sib_iters = (int)r->sib_proof.turbo_iters;
+			agg->sib_fmt = (int)r->sib_proof.dci_fmt;
+			agg->sib_rnti_kind = r->sib_proof.rnti_kind;
+			agg->sib_is_sib1 = r->sib_proof.is_sib1 ? 1 : 0;
+			agg->sib_rv_idx = r->sib_proof.rv_idx;
+		}
+	}
 	agg->active_prb_sum += (int)r->active_prbs;
 	for (int m = 0; m < NOVSA_MOD_COUNT; m++) {
 		agg->mod_counts[m] += r->mod_counts[m];
@@ -262,11 +289,14 @@ static void capture_carrier(app_ctx_t *ctx, uint32_t f_khz, carrier_agg_t *agg)
 	const int *sfs = agg->cell.tdd ? tdd_sfs : fdd_sfs;
 	for (int i = 0; i < APP_NUM_CAPTURES; i++) {
 		const int sf = sfs[i];
-		const uint64_t base = sf0_cyc + (uint64_t)sf * APP_SF_CYC;
+		const uint64_t base = sf0_cyc + ((uint64_t)sf * fcyc) / 10ULL;
 		uint64_t target = advance_cyc(base, fcyc, 720000ULL);
-		if (i < 8 && fcyc > 0ULL) {
-			const int64_t df = llround((double)((int64_t)target - (int64_t)sf0_cyc) / (double)fcyc);
-			if (((agg->cell.sfn + (int)df) & 1) != 0) target += fcyc;
+		const bool sib1_window = i < 8 && sf == 5;
+		if (sib1_window) {
+			/* TS 36.331 5.2.1.2: SIB1 occupies SF5 in even radio frames.
+			 * Base already includes the half-frame SF5 offset. */
+			const uint64_t frame_delta = (target - base) / fcyc;
+			if ((((uint64_t)agg->cell.sfn + frame_delta) & 1ULL) != 0ULL) target += fcyc;
 		}
 		const uint64_t cap_at = target - (uint64_t)APP_LEAD_US * 240ULL;
 		uint64_t t0 = 0ULL;
@@ -281,6 +311,7 @@ static void capture_carrier(app_ctx_t *ctx, uint32_t f_khz, carrier_agg_t *agg)
 			const int64_t dcyc = llround((ctx->res->sym0_pos_40m - lead_40m) * 6.0);
 			if (dcyc > -24000LL && dcyc < 24000LL) sf0_cyc = (uint64_t)((int64_t)sf0_cyc + dcyc);
 		}
+		if (sib1_window) agg->sib1_sf5_captures++;
 		merge_sf_result(agg, ctx->res);
 	}
 }
@@ -310,10 +341,16 @@ static void emit_carrier_json(const carrier_agg_t *a, bool comma)
 			   safe_f(a->cfi_corr_sum / nc), safe_f(a->ctrl_evm_sum / ncf));
 	sdr_console_printf(",\"rs_sinr_db\":%.2f,\"tau_rms_ns\":%.2f,\"cfo_hz\":%.1f",
 			   safe_f(a->sinr_sum / nc), safe_f(a->tau_sum / nc), safe_f(a->cfo_sum / nc));
-	sdr_console_printf(",\"phich_max\":%d,\"phich_avg\":%.2f,\"phich_ack\":%d,\"phich_nack\":%d,\"cce_avg\":%.2f,\"cce_tot\":%d,\"si_dci\":%d,\"p_dci\":%d",
+	sdr_console_printf(",\"phich_max\":%d,\"phich_avg\":%.2f,\"phich_ack\":%d,\"phich_nack\":%d,\"cce_avg\":%.2f,\"cce_tot\":%d,\"si_dci\":%d,\"p_dci\":%d,\"sib_crc24_ok\":%d,\"sib_tbs\":%d,\"sib_band\":%d,\"sib_iters\":%d,\"sib_fmt\":%d",
 			   a->phich_max, safe_f((float)a->phich_sum / nc),
 			   a->phich_ack_sum, a->phich_nack_sum,
-			   safe_f((float)a->active_cce_sum / nc), a->total_cce_max, a->si_dci_ok, a->p_dci_ok);
+			   safe_f((float)a->active_cce_sum / nc), a->total_cce_max,
+			   a->si_dci_ok, a->p_dci_ok, a->sib_crc24_ok,
+			   a->sib_tbs, a->sib_band, a->sib_iters, a->sib_fmt);
+	sdr_console_printf(",\"sib_rnti_kind\":%d,\"sib_is_sib1\":%d,\"sib_rv_idx\":%d,"
+			   "\"si_crc24_ok\":%d,\"p_crc24_ok\":%d,\"crc24_trials\":%d,\"sib1_sf5_captures\":%d",
+			   a->sib_rnti_kind, a->sib_is_sib1, a->sib_rv_idx,
+			   a->si_crc24_ok, a->p_crc24_ok, a->crc24_trials, a->sib1_sf5_captures);
 	sdr_console_printf(",\"prb_avg\":%.2f,\"mods\":[%lu,%lu,%lu,%lu,%lu,%lu],\"tm\":[%lu,%lu,%lu,%lu,%lu]",
 			   safe_f((float)a->active_prb_sum / nc),
 			   (unsigned long)a->mod_counts[0], (unsigned long)a->mod_counts[1],
@@ -388,7 +425,8 @@ void app_main(void)
 	for (int i = 0; i < 4; i++) {
 		capture_carrier(&ctx, targets[i], &all_agg[i]);
 	}
-	sdr_console_printf("<<<NOVSA_JSON_BEGIN>>>\n{\"schema\":\"piranesi.novsa-live/v1\",\"version\":\"1.0.0\",\"rx_only\":true,\"b3_ctrl_tries\":10,\"b3_ctrl_locks\":%d,\"carriers\":[", b3_locks);
+	sdr_console_printf("<<<NOVSA_JSON_BEGIN>>>\n{\"schema\":\"piranesi.novsa-live/v1\",\"version\":\"%s\",\"rx_only\":true,\"b3_ctrl_tries\":10,\"b3_ctrl_locks\":%d,\"carriers\":[",
+			   esp_app_get_description()->version, b3_locks);
 	for (int i = 0; i < 4; i++) {
 		emit_carrier_json(&all_agg[i], i > 0);
 	}

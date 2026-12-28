@@ -402,6 +402,9 @@ int novsa_analyze_subframe_40m(novsa_ws_t *ws, const int16_t *iq40, int n_samp,
 		return -1;
 	}
 	novsa_analyze_ctrl(ws, cell, sf, res);
+	if (res->ctrl.ok && res->ctrl.n_dci_hits > 0U) {
+		novsa_verify_broadcast_pdsch(ws, cell, sf, res);
+	}
 	novsa_analyze_pdsch(ws, cell, sf, res);
 	return 0;
 }
