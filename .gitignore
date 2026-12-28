@@ -1,0 +1,14 @@
+build/
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+*.o
+*.a
+*.bin
+*.elf
+*.iq
+*.raw
+*.bundle
+.DS_Store
+__pycache__/
